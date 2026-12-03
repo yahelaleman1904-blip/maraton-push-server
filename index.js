@@ -1,16 +1,19 @@
 const express = require("express");
 const cors = require("cors");
-const admin = require("firebase-admin");
+const { initializeApp, cert } = require("firebase-admin/app");
+const { getMessaging } = require("firebase-admin/messaging");
 
 const app = express();
 app.use(cors());
 app.use(express.json());
 
-// Lee la llave privada desde la variable de entorno en Render
 const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+if (serviceAccount.private_key) {
+  serviceAccount.private_key = serviceAccount.private_key.replace(/\\n/g, "\n");
+}
 
-admin.initializeApp({
-  credential: admin.credential.cert(serviceAccount),
+initializeApp({
+  credential: cert(serviceAccount),
 });
 
 app.get("/", (req, res) => {
@@ -25,7 +28,7 @@ app.post("/notify", async (req, res) => {
   }
 
   try {
-    const response = await admin.messaging().send({
+    const response = await getMessaging().send({
       token,
       notification: { title, body },
       android: {
