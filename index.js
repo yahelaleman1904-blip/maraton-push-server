@@ -28,13 +28,14 @@ app.post("/notify", async (req, res) => {
   }
 
   try {
-    const response = await getMessaging().send({
+      const response = await getMessaging().send({
       token,
       notification: { title, body },
       android: {
         priority: "high",
         notification: {
-          sound: "default",
+          channelId: "maraton_harry_potter_v1",
+          sound: "hedwig_theme",
         },
       },
     });
