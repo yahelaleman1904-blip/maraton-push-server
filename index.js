@@ -46,6 +46,57 @@ app.post("/notify", async (req, res) => {
   }
 });
 
+// ==================== SELECTOR AUTOMÁTICO DE MODELOS GRATUITOS ====================
+let cachedWorkingModel = null;
+
+async function getFreeFlashModels(apiKey) {
+  const fallbackList = [
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash-lite",
+    "gemini-2.0-flash",
+  ];
+
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`
+    );
+    if (!res.ok) return fallbackList;
+
+    const data = await res.json();
+    const models = (data.models || [])
+      .filter((m) => {
+        const name = (m.name || "").replace("models/", "").toLowerCase();
+        const supportsText = (m.supportedGenerationMethods || []).includes(
+          "generateContent"
+        );
+        // Solo modelos flash/flash-lite de texto (nunca pro, ultra, audio, imagen ni tts)
+        const isFreeFlash =
+          name.startsWith("gemini-") &&
+          name.includes("flash") &&
+          !name.includes("image") &&
+          !name.includes("audio") &&
+          !name.includes("tts") &&
+          !name.includes("live") &&
+          !name.includes("thinking");
+        return supportsText && isFreeFlash;
+      })
+      .map((m) => m.name.replace("models/", ""));
+
+    // Priorizar: primero flash-lite más recientes, luego flash normales
+    models.sort((a, b) => {
+      const aLite = a.includes("lite") ? 1 : 0;
+      const bLite = b.includes("lite") ? 1 : 0;
+      if (aLite !== bLite) return bLite - aLite;
+      return b.localeCompare(a);
+    });
+
+    return models.length > 0 ? models : fallbackList;
+  } catch {
+    return fallbackList;
+  }
+}
+
 // ==================== QUIZ + TROFEO TEMÁTICO CON GEMINI ====================
 app.post("/generate-quiz", async (req, res) => {
   try {
@@ -90,48 +141,70 @@ Reglas:
 - Responde ÚNICAMENTE con el JSON válido, sin texto adicional.
 `;
 
-const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`;
-
-    const response = await fetch(geminiUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: {
-          responseMimeType: "application/json",
-          temperature: 0.7,
-        },
-      }),
-    });
-
-    if (!response.ok) {
-      const errText = await response.text();
-      console.error("Error Gemini:", errText);
-      return res.status(502).json({ error: "Gemini no respondió correctamente" });
+    // Si ya tenemos un modelo funcionando en caché, lo probamos primero
+    let candidates = cachedWorkingModel ? [cachedWorkingModel] : [];
+    const discovered = await getFreeFlashModels(apiKey);
+    for (const m of discovered) {
+      if (!candidates.includes(m)) candidates.push(m);
     }
 
-    const data = await response.json();
-    const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!rawText) {
-      return res.status(502).json({ error: "Respuesta vacía de Gemini" });
+    let lastError = "Ningún modelo gratuito respondió";
+
+    for (const modelName of candidates) {
+      try {
+        const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`;
+
+        const response = await fetch(geminiUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: {
+              responseMimeType: "application/json",
+              temperature: 0.7,
+            },
+          }),
+        });
+
+        if (!response.ok) {
+          const errText = await response.text();
+          console.warn(`Modelo ${modelName} falló (${response.status}):`, errText);
+          lastError = `Modelo ${modelName}: HTTP ${response.status}`;
+          if (cachedWorkingModel === modelName) cachedWorkingModel = null;
+          continue; // Prueba automáticamente el siguiente modelo gratuito
+        }
+
+        const data = await response.json();
+        const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+        if (!rawText) continue;
+
+        const parsed = JSON.parse(rawText);
+        if (!Array.isArray(parsed.questions) || parsed.questions.length < 5) {
+          continue;
+        }
+
+        // Guardar en caché el modelo que sí funcionó
+        cachedWorkingModel = modelName;
+        console.log(`Quiz generado con éxito usando modelo gratuito: ${modelName}`);
+
+        return res.json({
+          modelUsed: modelName,
+          questions: parsed.questions.slice(0, 5),
+          theme: parsed.theme || {
+            trophyTitle: `Fan de ${title}`,
+            trophyIcon: "🎬",
+            tagline: "¡Misión cinematográfica completada juntos!",
+            emojis: ["🎬", "🍿", "✨"],
+            colors: ["#ef4444", "#fbbf24", "#22c55e"],
+          },
+        });
+      } catch (innerErr) {
+        console.warn(`Error intentando con ${modelName}:`, innerErr.message);
+        lastError = innerErr.message;
+      }
     }
 
-    const parsed = JSON.parse(rawText);
-
-    if (!Array.isArray(parsed.questions) || parsed.questions.length < 5) {
-      return res.status(502).json({ error: "Quiz incompleto generado por IA" });
-    }
-
-    res.json({
-      questions: parsed.questions.slice(0, 5),
-      theme: parsed.theme || {
-        trophyTitle: `Fan de ${title}`,
-        trophyIcon: "🎬",
-        tagline: "¡Misión cinematográfica completada juntos!",
-        emojis: ["🎬", "🍿", "✨"],
-        colors: ["#ef4444", "#fbbf24", "#22c55e"],
-      },
-    });
+    res.status(502).json({ error: `Gemini no respondió (${lastError})` });
   } catch (err) {
     console.error("Error en /generate-quiz:", err);
     res.status(500).json({ error: "Error interno generando el quiz" });
