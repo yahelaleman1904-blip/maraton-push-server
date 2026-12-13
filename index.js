@@ -5,7 +5,7 @@ const { getMessaging } = require("firebase-admin/messaging");
 
 const app = express();
 app.use(cors());
-app.use(express.json({ limit: "2mb" }));
+app.use(express.json({ limit: "4mb" }));
 
 const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
 if (serviceAccount.private_key) {
@@ -100,7 +100,6 @@ async function getFreeFlashModels(apiKey) {
   }
 }
 
-// Helper reutilizable (acepta texto simple o partes multimodales con imágenes)
 async function generateJsonWithGemini(
   promptOrParts,
   { temperature = 0.7, validate } = {}
@@ -176,11 +175,11 @@ async function generateJsonWithGemini(
   throw err;
 }
 
-// Descarga miniaturas ligeras (w300) desde TMDB para que Gemini las analice visualmente
-async function fetchTmdbThumbnails(imagePaths = []) {
+// Descarga hasta 18 miniaturas ligeras (w300) para que Gemini descarte pósters y elija solo fotogramas reales
+async function fetchTmdbThumbnails(imagePaths = [], maxCandidates = 18) {
   const validPaths = (Array.isArray(imagePaths) ? imagePaths : [])
     .filter((p) => typeof p === "string" && /^\/[a-zA-Z0-9._-]+$/.test(p))
-    .slice(0, 10);
+    .slice(0, maxCandidates);
 
   const results = await Promise.all(
     validPaths.map(async (path) => {
@@ -272,7 +271,7 @@ Reglas:
   }
 });
 
-// ==================== 2. 10 ESCENAS VISUALES (TMDB + GEMINI VISION) ====================
+// ==================== 2. 10 ESCENAS REALES (DESCARTE DE PÓSTERS + ARCO COMPLETO) ====================
 app.post("/generate-scenes", async (req, res) => {
   try {
     const {
@@ -287,17 +286,17 @@ app.post("/generate-scenes", async (req, res) => {
     }
 
     const safeCount = Math.max(5, Math.min(12, Number(count) || 10));
-    const loadedImages = await fetchTmdbThumbnails(imagePaths);
+    const loadedImages = await fetchTmdbThumbnails(imagePaths, 18);
 
     const buildTextOnlyPrompt = () => `
 Eres un experto cinéfilo en español de México.
 Película: "${title}"
 Sinopsis de referencia: "${overview}"
 
-Genera EXACTAMENTE ${safeCount} escenas más memorables e icónicas de TODA la película "${title}", repartidas obligatoriamente en todo el arco de la historia:
+Genera EXACTAMENTE ${safeCount} escenas MÁS ICÓNICAS Y MEMORABLES de TODA la película "${title}", cubriendo obligatoriamente toda la historia:
 - 2 escenas del inicio
-- 3 escenas del desarrollo / pasado / momentos cómicos o tiernos
-- 3 escenas del clímax o giro principal
+- 3 escenas del desarrollo / pasado / momentos divertidos o tiernos
+- 3 escenas del clímax o gran giro
 - 2 escenas del cierre y final emotivo
 
 Devuelve ÚNICAMENTE un JSON válido:
@@ -306,7 +305,7 @@ Devuelve ÚNICAMENTE un JSON válido:
     {
       "id": "s1",
       "emoji": "🎄",
-      "title": "Descripción clara de qué ocurre en esa escena (máximo 11 palabras)",
+      "title": "Descripción breve y reconocible de la escena (máx 11 palabras)",
       "imageIndex": null
     }
   ]
@@ -316,27 +315,27 @@ Devuelve ÚNICAMENTE un JSON válido:
     let modelUsed = "";
     let parsed = null;
 
-    // Si TMDB nos dio fotogramas reales, Gemini los VE para que foto y texto coincidan al 100%
     if (loadedImages.length > 0) {
-      const missingCount = Math.max(0, safeCount - loadedImages.length);
-
       const visionIntro = `
-Eres un experto cinéfilo en español de México.
+Eres un curador experto de cine en español de México.
 Película: "${title}"
 Sinopsis de referencia: "${overview}"
 
-Te entrego ${loadedImages.length} capturas reales de la película "${title}", numeradas del índice 0 al ${
+Te entrego ${loadedImages.length} imágenes candidatas de TMDB numeradas del índice 0 al ${
         loadedImages.length - 1
       }.
 
-Tu tarea:
-1. Observa CADA imagen con atención y redacta qué escena o momento exacto de "${title}" está mostrando esa imagen (máximo 11 palabras, claro y reconocible para quien vio la película). Usa el índice exacto de esa imagen en "imageIndex".
-${
-  missingCount > 0
-    ? `2. Como solo hay ${loadedImages.length} imágenes, agrega exactamente ${missingCount} escenas icónicas adicionales de partes que falten (pasado, clímax o final emotivo) con "imageIndex": null para completar EXACTAMENTE ${safeCount} escenas.`
-    : `2. Debes incluir las ${loadedImages.length} imágenes sin repetir ningún "imageIndex".`
-}
-3. Ordena el arreglo final "highlightMoments" cronológicamente desde el inicio hasta el final de la película.
+REGLA CRÍTICA DE FILTRADO (OBLIGATORIA):
+- Muchas imágenes de TMDB son PÓSTERS, PORTADAS, BANNERS PROMOCIONALES, FONDOS DE ESTUDIO (fondo negro o plano) O PERSONAJES POSANDO A CÁMARA.
+- **DESCARTA Y RECHAZA OBLIGATORIAMENTE** cualquier imagen que sea póster, arte promocional, portada, collage, fondo negro con objeto/mano, o personaje posando para la publicidad.
+- **SELECCIONA ÚNICAMENTE FOTOGRAMAS REALES** sacados de escenas dentro de la película (donde se ve una escena real de la trama con escenografía y acción).
+- Si dos fotogramas muestran casi la misma escena o el mismo plano, elige solo el mejor y descarta el repetido.
+
+TU TAREA PARA ARMAR EXACTAMENTE ${safeCount} ESCENAS:
+1. De las imágenes candidatas, elige hasta ${safeCount} FOTOGRAMAS REALES (no pósters) que representen escenas variadas e icónicas de "${title}".
+2. Para cada fotograma real que elijas, asigna su índice exacto en "imageIndex" y redacta qué momento concreto de la historia está ocurriendo en esa escena (máximo 11 palabras). PROHIBIDO usar palabras como "póster", "portada", "promocional", "pose clásica" o "primer plano".
+3. Si después de descartar pósters y duplicados te quedan menos de ${safeCount} fotogramas reales, **COMPLETA las escenas restantes con "imageIndex": null** usando los momentos más icónicos e inolvidables que falten de la película (por ejemplo: el pasado del protagonista, el momento más gracioso, el clímax o el final emotivo) para que el listado SIEMPRE cubra inicio, desarrollo, clímax y final.
+4. Ordena las EXACTAMENTE ${safeCount} escenas de forma cronológica (del inicio al final de la película).
 
 Devuelve ÚNICAMENTE un JSON válido con esta estructura exacta:
 {
@@ -344,7 +343,7 @@ Devuelve ÚNICAMENTE un JSON válido con esta estructura exacta:
     {
       "id": "s1",
       "emoji": "🎄",
-      "title": "Descripción breve y clara de lo que muestra la escena (máx 11 palabras)",
+      "title": "Descripción clara de la escena de la trama (máx 11 palabras)",
       "imageIndex": 0
     }
   ]
@@ -353,7 +352,7 @@ Devuelve ÚNICAMENTE un JSON válido con esta estructura exacta:
 
       const parts = [{ text: visionIntro }];
       loadedImages.forEach((img, idx) => {
-        parts.push({ text: `Imagen índice ${idx}:` });
+        parts.push({ text: `Candidata índice ${idx}:` });
         parts.push({
           inlineData: {
             mimeType: img.mimeType,
@@ -364,7 +363,7 @@ Devuelve ÚNICAMENTE un JSON válido con esta estructura exacta:
 
       try {
         const visionRes = await generateJsonWithGemini(parts, {
-          temperature: 0.45,
+          temperature: 0.4,
           validate: (p) =>
             Array.isArray(p?.highlightMoments) &&
             p.highlightMoments.length >= Math.min(safeCount, 5),
@@ -379,7 +378,6 @@ Devuelve ÚNICAMENTE un JSON válido con esta estructura exacta:
       }
     }
 
-    // Respaldo solo texto cubriendo toda la película si no había imágenes o falló visión
     if (!parsed) {
       const textRes = await generateJsonWithGemini(buildTextOnlyPrompt(), {
         temperature: 0.65,
@@ -390,20 +388,31 @@ Devuelve ÚNICAMENTE un JSON válido con esta estructura exacta:
       parsed = textRes.data;
     }
 
+    const usedImageIndices = new Set();
+    const promoRegex = /\b(p[oó]ster|portada|promocional|cartel oficial|pose cl[aá]sica)\b/i;
+
     const cleanMoments = parsed.highlightMoments
       .slice(0, safeCount)
       .map((m, idx) => {
-        const imgIdx =
+        const rawTitle =
+          typeof m === "string" ? m : m?.title || `Escena ${idx + 1}`;
+        const looksLikePromo = promoRegex.test(rawTitle);
+
+        let imgIdx =
+          !looksLikePromo &&
           typeof m?.imageIndex === "number" &&
           m.imageIndex >= 0 &&
-          m.imageIndex < loadedImages.length
+          m.imageIndex < loadedImages.length &&
+          !usedImageIndices.has(m.imageIndex)
             ? m.imageIndex
             : null;
+
+        if (imgIdx !== null) usedImageIndices.add(imgIdx);
 
         return {
           id: m?.id || `s${idx + 1}`,
           emoji: m?.emoji || "🎬",
-          title: typeof m === "string" ? m : m?.title || `Escena ${idx + 1}`,
+          title: rawTitle,
           imageUrl:
             imgIdx !== null
               ? `https://image.tmdb.org/t/p/w780${loadedImages[imgIdx].path}`
@@ -412,9 +421,9 @@ Devuelve ÚNICAMENTE un JSON válido con esta estructura exacta:
       });
 
     console.log(
-      `Escenas (${cleanMoments.length}, fotos: ${
+      `Escenas (${cleanMoments.length}, fotogramas reales: ${
         cleanMoments.filter((x) => x.imageUrl).length
-      }) generadas para "${title}" usando: ${modelUsed}`
+      }/${loadedImages.length} candidatas) para "${title}" usando: ${modelUsed}`
     );
 
     return res.json({
