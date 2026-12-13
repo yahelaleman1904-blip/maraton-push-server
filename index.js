@@ -17,14 +17,19 @@ initializeApp({
 });
 
 app.get("/", (req, res) => {
-  res.json({ ok: true, status: "Servidor de notificaciones Maraton Navidad activo" });
+  res.json({
+    ok: true,
+    status: "Servidor de notificaciones Maraton Navidad activo",
+  });
 });
 
 app.post("/notify", async (req, res) => {
   const { token, title, body } = req.body;
 
   if (!token || !title || !body) {
-    return res.status(400).json({ error: "Faltan campos: token, title o body" });
+    return res
+      .status(400)
+      .json({ error: "Faltan campos: token, title o body" });
   }
 
   try {
@@ -97,17 +102,81 @@ async function getFreeFlashModels(apiKey) {
   }
 }
 
-// ==================== QUIZ + TROFEO TEMÁTICO CON GEMINI ====================
+// Helper reutilizable para cualquier endpoint JSON con Gemini
+async function generateJsonWithGemini(prompt, { temperature = 0.7, validate } = {}) {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    const err = new Error("Falta GEMINI_API_KEY en Render");
+    err.status = 500;
+    throw err;
+  }
+
+  let candidates = cachedWorkingModel ? [cachedWorkingModel] : [];
+  const discovered = await getFreeFlashModels(apiKey);
+  for (const m of discovered) {
+    if (!candidates.includes(m)) candidates.push(m);
+  }
+
+  let lastError = "Ningún modelo gratuito respondió";
+
+  for (const modelName of candidates) {
+    try {
+      const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`;
+
+      const response = await fetch(geminiUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: {
+            responseMimeType: "application/json",
+            temperature,
+          },
+        }),
+      });
+
+      if (!response.ok) {
+        const errText = await response.text();
+        console.warn(`Modelo ${modelName} falló (${response.status}):`, errText);
+        lastError = `Modelo ${modelName}: HTTP ${response.status}`;
+        if (cachedWorkingModel === modelName) cachedWorkingModel = null;
+        continue;
+      }
+
+      const data = await response.json();
+      const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (!rawText) continue;
+
+      const cleaned = rawText
+        .replace(/```json/gi, "")
+        .replace(/```/g, "")
+        .trim();
+      const parsed = JSON.parse(cleaned);
+
+      if (validate && !validate(parsed)) {
+        console.warn(`Modelo ${modelName} devolvió estructura incompleta`);
+        continue;
+      }
+
+      cachedWorkingModel = modelName;
+      return { modelUsed: modelName, data: parsed };
+    } catch (innerErr) {
+      console.warn(`Error intentando con ${modelName}:`, innerErr.message);
+      lastError = innerErr.message;
+    }
+  }
+
+  const err = new Error(`Gemini no respondió (${lastError})`);
+  err.status = 502;
+  throw err;
+}
+
+// ==================== 1. QUIZ + TROFEO TEMÁTICO CON GEMINI ====================
 app.post("/generate-quiz", async (req, res) => {
   try {
     const { title, overview = "" } = req.body || {};
     if (!title) {
       return res.status(400).json({ error: "Falta el título de la película" });
-    }
-
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      return res.status(500).json({ error: "Falta GEMINI_API_KEY en Render" });
     }
 
     const prompt = `
@@ -141,73 +210,151 @@ Reglas:
 - Responde ÚNICAMENTE con el JSON válido, sin texto adicional.
 `;
 
-    // Si ya tenemos un modelo funcionando en caché, lo probamos primero
-    let candidates = cachedWorkingModel ? [cachedWorkingModel] : [];
-    const discovered = await getFreeFlashModels(apiKey);
-    for (const m of discovered) {
-      if (!candidates.includes(m)) candidates.push(m);
-    }
+    const { modelUsed, data: parsed } = await generateJsonWithGemini(prompt, {
+      temperature: 0.7,
+      validate: (p) => Array.isArray(p?.questions) && p.questions.length >= 5,
+    });
 
-    let lastError = "Ningún modelo gratuito respondió";
+    console.log(`Quiz generado con éxito usando modelo gratuito: ${modelUsed}`);
 
-    for (const modelName of candidates) {
-      try {
-        const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`;
-
-        const response = await fetch(geminiUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: {
-              responseMimeType: "application/json",
-              temperature: 0.7,
-            },
-          }),
-        });
-
-        if (!response.ok) {
-          const errText = await response.text();
-          console.warn(`Modelo ${modelName} falló (${response.status}):`, errText);
-          lastError = `Modelo ${modelName}: HTTP ${response.status}`;
-          if (cachedWorkingModel === modelName) cachedWorkingModel = null;
-          continue; // Prueba automáticamente el siguiente modelo gratuito
-        }
-
-        const data = await response.json();
-        const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (!rawText) continue;
-
-        const parsed = JSON.parse(rawText);
-        if (!Array.isArray(parsed.questions) || parsed.questions.length < 5) {
-          continue;
-        }
-
-        // Guardar en caché el modelo que sí funcionó
-        cachedWorkingModel = modelName;
-        console.log(`Quiz generado con éxito usando modelo gratuito: ${modelName}`);
-
-        return res.json({
-          modelUsed: modelName,
-          questions: parsed.questions.slice(0, 5),
-          theme: parsed.theme || {
-            trophyTitle: `Fan de ${title}`,
-            trophyIcon: "🎬",
-            tagline: "¡Misión cinematográfica completada juntos!",
-            emojis: ["🎬", "🍿", "✨"],
-            colors: ["#ef4444", "#fbbf24", "#22c55e"],
-          },
-        });
-      } catch (innerErr) {
-        console.warn(`Error intentando con ${modelName}:`, innerErr.message);
-        lastError = innerErr.message;
-      }
-    }
-
-    res.status(502).json({ error: `Gemini no respondió (${lastError})` });
+    return res.json({
+      modelUsed,
+      questions: parsed.questions.slice(0, 5),
+      theme: parsed.theme || {
+        trophyTitle: `Fan de ${title}`,
+        trophyIcon: "🎬",
+        tagline: "¡Misión cinematográfica completada juntos!",
+        emojis: ["🎬", "🍿", "✨"],
+        colors: ["#ef4444", "#fbbf24", "#22c55e"],
+      },
+    });
   } catch (err) {
     console.error("Error en /generate-quiz:", err);
-    res.status(500).json({ error: "Error interno generando el quiz" });
+    res
+      .status(err.status || 500)
+      .json({ error: err.message || "Error interno generando el quiz" });
+  }
+});
+
+// ==================== 2. 10 ESCENAS ICÓNICAS (PRECARGA 1 DÍA ANTES) ====================
+app.post("/generate-scenes", async (req, res) => {
+  try {
+    const { title, overview = "", count = 10 } = req.body || {};
+    if (!title) {
+      return res.status(400).json({ error: "Falta el título de la película." });
+    }
+
+    const safeCount = Math.max(5, Math.min(12, Number(count) || 10));
+
+    const prompt = `
+Eres un experto cinéfilo en español de México.
+Película: "${title}"
+Sinopsis de referencia: "${overview}"
+
+Genera EXACTAMENTE ${safeCount} escenas o momentos clave más icónicos, divertidos, tiernos o memorables de esta película, ordenados cronológicamente (del inicio hacia el final) para que alguien que ya la vio elija su favorita.
+
+Devuelve ÚNICAMENTE un JSON válido con esta estructura exacta:
+{
+  "highlightMoments": [
+    {
+      "id": "s1",
+      "emoji": "🎄",
+      "title": "Descripción corta y reconocible de la escena (máximo 10 palabras)"
+    }
+  ]
+}
+
+Reglas:
+- Exactamente ${safeCount} elementos en "highlightMoments".
+- Usa ids "s1", "s2", ..., "s${safeCount}".
+- Cada escena debe ser específica de "${title}" (no genérica) y llevar 1 solo emoji acorde.
+- Responde ÚNICAMENTE con el JSON válido, sin markdown ni texto extra.
+`;
+
+    const { modelUsed, data: parsed } = await generateJsonWithGemini(prompt, {
+      temperature: 0.65,
+      validate: (p) =>
+        Array.isArray(p?.highlightMoments) && p.highlightMoments.length >= 5,
+    });
+
+    const cleanMoments = parsed.highlightMoments
+      .slice(0, safeCount)
+      .map((m, idx) => ({
+        id: m?.id || `s${idx + 1}`,
+        emoji: m?.emoji || "🎬",
+        title: typeof m === "string" ? m : m?.title || `Escena ${idx + 1}`,
+      }));
+
+    console.log(
+      `Escenas (${cleanMoments.length}) generadas para "${title}" usando: ${modelUsed}`
+    );
+
+    return res.json({
+      modelUsed,
+      highlightMoments: cleanMoments,
+    });
+  } catch (err) {
+    console.error("Error en /generate-scenes:", err);
+    res
+      .status(err.status || 500)
+      .json({ error: err.message || "No se pudieron generar las escenas." });
+  }
+});
+
+// ==================== 3. ADN CINÉFILO PERSONALIZADO (PERFIL) ====================
+app.post("/generate-bio", async (req, res) => {
+  try {
+    const {
+      name = "Cinéfilo",
+      avgRating = "—",
+      watchedCount = 0,
+      dominantEmotion = "neutral",
+      reviews = [],
+    } = req.body || {};
+
+    const reviewsSummary = (Array.isArray(reviews) ? reviews : [])
+      .slice(0, 10)
+      .map(
+        (r) =>
+          `- "${r.title}": ${r.rating || 0}/5 estrellas, tier="${
+            r.tier || "sin tier"
+          }", comentario="${(r.comment || "").slice(0, 80)}"`
+      )
+      .join("\n");
+
+    const prompt = `
+Eres un narrador divertido y cálido en español de México para una app de maratón navideño en pareja.
+Analiza el historial cinéfilo de ${name}:
+- Películas vistas: ${watchedCount}
+- Promedio de estrellas: ${avgRating}
+- Emoción dominante: ${dominantEmotion}
+- Reseñas y Tier List:
+${reviewsSummary || "Aún sin reseñas registradas."}
+
+Devuelve ÚNICAMENTE un JSON válido con esta estructura exacta:
+{
+  "nickname": "Apodo cinéfilo navideño ingenioso con 1 emoji (máx 34 caracteres)",
+  "summary": "Descripción divertida, cariñosa y personalizada de 2 a 3 frases (máx 240 caracteres) citando al menos 1 película real que haya calificado."
+}
+`;
+
+    const { modelUsed, data: parsed } = await generateJsonWithGemini(prompt, {
+      temperature: 0.8,
+      validate: (p) => Boolean(p?.summary),
+    });
+
+    console.log(`Bio IA generada para ${name} usando: ${modelUsed}`);
+
+    return res.json({
+      modelUsed,
+      nickname: parsed.nickname || "Cinéfil@ Navideñ@ 🎄",
+      summary: parsed.summary,
+    });
+  } catch (err) {
+    console.error("Error en /generate-bio:", err);
+    res
+      .status(err.status || 500)
+      .json({ error: err.message || "No se pudo generar el ADN cinéfilo." });
   }
 });
 
