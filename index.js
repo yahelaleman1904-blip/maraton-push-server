@@ -5,7 +5,7 @@ const { getMessaging } = require("firebase-admin/messaging");
 
 const app = express();
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: "2mb" }));
 
 const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
 if (serviceAccount.private_key) {
@@ -75,7 +75,6 @@ async function getFreeFlashModels(apiKey) {
         const supportsText = (m.supportedGenerationMethods || []).includes(
           "generateContent"
         );
-        // Solo modelos flash/flash-lite de texto (nunca pro, ultra, audio, imagen ni tts)
         const isFreeFlash =
           name.startsWith("gemini-") &&
           name.includes("flash") &&
@@ -88,7 +87,6 @@ async function getFreeFlashModels(apiKey) {
       })
       .map((m) => m.name.replace("models/", ""));
 
-    // Priorizar: primero flash-lite más recientes, luego flash normales
     models.sort((a, b) => {
       const aLite = a.includes("lite") ? 1 : 0;
       const bLite = b.includes("lite") ? 1 : 0;
@@ -102,14 +100,21 @@ async function getFreeFlashModels(apiKey) {
   }
 }
 
-// Helper reutilizable para cualquier endpoint JSON con Gemini
-async function generateJsonWithGemini(prompt, { temperature = 0.7, validate } = {}) {
+// Helper reutilizable (acepta texto simple o partes multimodales con imágenes)
+async function generateJsonWithGemini(
+  promptOrParts,
+  { temperature = 0.7, validate } = {}
+) {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     const err = new Error("Falta GEMINI_API_KEY en Render");
     err.status = 500;
     throw err;
   }
+
+  const parts = Array.isArray(promptOrParts)
+    ? promptOrParts
+    : [{ text: String(promptOrParts) }];
 
   let candidates = cachedWorkingModel ? [cachedWorkingModel] : [];
   const discovered = await getFreeFlashModels(apiKey);
@@ -127,7 +132,7 @@ async function generateJsonWithGemini(prompt, { temperature = 0.7, validate } = 
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
+          contents: [{ parts }],
           generationConfig: {
             responseMimeType: "application/json",
             temperature,
@@ -169,6 +174,37 @@ async function generateJsonWithGemini(prompt, { temperature = 0.7, validate } = 
   const err = new Error(`Gemini no respondió (${lastError})`);
   err.status = 502;
   throw err;
+}
+
+// Descarga miniaturas ligeras (w300) desde TMDB para que Gemini las analice visualmente
+async function fetchTmdbThumbnails(imagePaths = []) {
+  const validPaths = (Array.isArray(imagePaths) ? imagePaths : [])
+    .filter((p) => typeof p === "string" && /^\/[a-zA-Z0-9._-]+$/.test(p))
+    .slice(0, 10);
+
+  const results = await Promise.all(
+    validPaths.map(async (path) => {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 7000);
+        const res = await fetch(`https://image.tmdb.org/t/p/w300${path}`, {
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+        if (!res.ok) return null;
+        const arrBuf = await res.arrayBuffer();
+        return {
+          path,
+          mimeType: res.headers.get("content-type") || "image/jpeg",
+          base64: Buffer.from(arrBuf).toString("base64"),
+        };
+      } catch {
+        return null;
+      }
+    })
+  );
+
+  return results.filter(Boolean);
 }
 
 // ==================== 1. QUIZ + TROFEO TEMÁTICO CON GEMINI ====================
@@ -236,22 +272,71 @@ Reglas:
   }
 });
 
-// ==================== 2. 10 ESCENAS ICÓNICAS (PRECARGA 1 DÍA ANTES) ====================
+// ==================== 2. 10 ESCENAS VISUALES (TMDB + GEMINI VISION) ====================
 app.post("/generate-scenes", async (req, res) => {
   try {
-    const { title, overview = "", count = 10 } = req.body || {};
+    const {
+      title,
+      overview = "",
+      count = 10,
+      imagePaths = [],
+    } = req.body || {};
+
     if (!title) {
       return res.status(400).json({ error: "Falta el título de la película." });
     }
 
     const safeCount = Math.max(5, Math.min(12, Number(count) || 10));
+    const loadedImages = await fetchTmdbThumbnails(imagePaths);
 
-    const prompt = `
+    const buildTextOnlyPrompt = () => `
 Eres un experto cinéfilo en español de México.
 Película: "${title}"
 Sinopsis de referencia: "${overview}"
 
-Genera EXACTAMENTE ${safeCount} escenas o momentos clave más icónicos, divertidos, tiernos o memorables de esta película, ordenados cronológicamente (del inicio hacia el final) para que alguien que ya la vio elija su favorita.
+Genera EXACTAMENTE ${safeCount} escenas más memorables e icónicas de TODA la película "${title}", repartidas obligatoriamente en todo el arco de la historia:
+- 2 escenas del inicio
+- 3 escenas del desarrollo / pasado / momentos cómicos o tiernos
+- 3 escenas del clímax o giro principal
+- 2 escenas del cierre y final emotivo
+
+Devuelve ÚNICAMENTE un JSON válido:
+{
+  "highlightMoments": [
+    {
+      "id": "s1",
+      "emoji": "🎄",
+      "title": "Descripción clara de qué ocurre en esa escena (máximo 11 palabras)",
+      "imageIndex": null
+    }
+  ]
+}
+`;
+
+    let modelUsed = "";
+    let parsed = null;
+
+    // Si TMDB nos dio fotogramas reales, Gemini los VE para que foto y texto coincidan al 100%
+    if (loadedImages.length > 0) {
+      const missingCount = Math.max(0, safeCount - loadedImages.length);
+
+      const visionIntro = `
+Eres un experto cinéfilo en español de México.
+Película: "${title}"
+Sinopsis de referencia: "${overview}"
+
+Te entrego ${loadedImages.length} capturas reales de la película "${title}", numeradas del índice 0 al ${
+        loadedImages.length - 1
+      }.
+
+Tu tarea:
+1. Observa CADA imagen con atención y redacta qué escena o momento exacto de "${title}" está mostrando esa imagen (máximo 11 palabras, claro y reconocible para quien vio la película). Usa el índice exacto de esa imagen en "imageIndex".
+${
+  missingCount > 0
+    ? `2. Como solo hay ${loadedImages.length} imágenes, agrega exactamente ${missingCount} escenas icónicas adicionales de partes que falten (pasado, clímax o final emotivo) con "imageIndex": null para completar EXACTAMENTE ${safeCount} escenas.`
+    : `2. Debes incluir las ${loadedImages.length} imágenes sin repetir ningún "imageIndex".`
+}
+3. Ordena el arreglo final "highlightMoments" cronológicamente desde el inicio hasta el final de la película.
 
 Devuelve ÚNICAMENTE un JSON válido con esta estructura exacta:
 {
@@ -259,34 +344,77 @@ Devuelve ÚNICAMENTE un JSON válido con esta estructura exacta:
     {
       "id": "s1",
       "emoji": "🎄",
-      "title": "Descripción corta y reconocible de la escena (máximo 10 palabras)"
+      "title": "Descripción breve y clara de lo que muestra la escena (máx 11 palabras)",
+      "imageIndex": 0
     }
   ]
 }
-
-Reglas:
-- Exactamente ${safeCount} elementos en "highlightMoments".
-- Usa ids "s1", "s2", ..., "s${safeCount}".
-- Cada escena debe ser específica de "${title}" (no genérica) y llevar 1 solo emoji acorde.
-- Responde ÚNICAMENTE con el JSON válido, sin markdown ni texto extra.
 `;
 
-    const { modelUsed, data: parsed } = await generateJsonWithGemini(prompt, {
-      temperature: 0.65,
-      validate: (p) =>
-        Array.isArray(p?.highlightMoments) && p.highlightMoments.length >= 5,
-    });
+      const parts = [{ text: visionIntro }];
+      loadedImages.forEach((img, idx) => {
+        parts.push({ text: `Imagen índice ${idx}:` });
+        parts.push({
+          inlineData: {
+            mimeType: img.mimeType,
+            data: img.base64,
+          },
+        });
+      });
+
+      try {
+        const visionRes = await generateJsonWithGemini(parts, {
+          temperature: 0.45,
+          validate: (p) =>
+            Array.isArray(p?.highlightMoments) &&
+            p.highlightMoments.length >= Math.min(safeCount, 5),
+        });
+        modelUsed = visionRes.modelUsed;
+        parsed = visionRes.data;
+      } catch (visionErr) {
+        console.warn(
+          "Falló análisis visual, usando respaldo solo texto:",
+          visionErr.message
+        );
+      }
+    }
+
+    // Respaldo solo texto cubriendo toda la película si no había imágenes o falló visión
+    if (!parsed) {
+      const textRes = await generateJsonWithGemini(buildTextOnlyPrompt(), {
+        temperature: 0.65,
+        validate: (p) =>
+          Array.isArray(p?.highlightMoments) && p.highlightMoments.length >= 5,
+      });
+      modelUsed = textRes.modelUsed;
+      parsed = textRes.data;
+    }
 
     const cleanMoments = parsed.highlightMoments
       .slice(0, safeCount)
-      .map((m, idx) => ({
-        id: m?.id || `s${idx + 1}`,
-        emoji: m?.emoji || "🎬",
-        title: typeof m === "string" ? m : m?.title || `Escena ${idx + 1}`,
-      }));
+      .map((m, idx) => {
+        const imgIdx =
+          typeof m?.imageIndex === "number" &&
+          m.imageIndex >= 0 &&
+          m.imageIndex < loadedImages.length
+            ? m.imageIndex
+            : null;
+
+        return {
+          id: m?.id || `s${idx + 1}`,
+          emoji: m?.emoji || "🎬",
+          title: typeof m === "string" ? m : m?.title || `Escena ${idx + 1}`,
+          imageUrl:
+            imgIdx !== null
+              ? `https://image.tmdb.org/t/p/w780${loadedImages[imgIdx].path}`
+              : "",
+        };
+      });
 
     console.log(
-      `Escenas (${cleanMoments.length}) generadas para "${title}" usando: ${modelUsed}`
+      `Escenas (${cleanMoments.length}, fotos: ${
+        cleanMoments.filter((x) => x.imageUrl).length
+      }) generadas para "${title}" usando: ${modelUsed}`
     );
 
     return res.json({
