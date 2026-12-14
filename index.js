@@ -175,35 +175,198 @@ async function generateJsonWithGemini(
   throw err;
 }
 
-// Descarga hasta 18 miniaturas ligeras (w300) para que Gemini descarte pósters y elija solo fotogramas reales
-async function fetchTmdbThumbnails(imagePaths = [], maxCandidates = 18) {
-  const validPaths = (Array.isArray(imagePaths) ? imagePaths : [])
-    .filter((p) => typeof p === "string" && /^\/[a-zA-Z0-9._-]+$/.test(p))
-    .slice(0, maxCandidates);
-
-  const results = await Promise.all(
-    validPaths.map(async (path) => {
-      try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 7000);
-        const res = await fetch(`https://image.tmdb.org/t/p/w300${path}`, {
-          signal: controller.signal,
-        });
-        clearTimeout(timer);
-        if (!res.ok) return null;
-        const arrBuf = await res.arrayBuffer();
-        return {
-          path,
-          mimeType: res.headers.get("content-type") || "image/jpeg",
-          base64: Buffer.from(arrBuf).toString("base64"),
-        };
-      } catch {
-        return null;
-      }
-    })
+// ==================== UTILIDADES DE FOTOGRAMAS (TMDB + YOUTUBE) ====================
+function isAllowedImageUrl(url) {
+  if (typeof url !== "string") return false;
+  return (
+    /^https:\/\/image\.tmdb\.org\/t\/p\/[a-z0-9_]+\/[a-zA-Z0-9._-]+$/.test(url) ||
+    /^https:\/\/i\.ytimg\.com\/vi\/[a-zA-Z0-9_-]{11}\/(mq[123]|hq[123]|mqdefault|hqdefault)\.jpg$/.test(
+      url
+    )
   );
+}
 
-  return results.filter(Boolean);
+// Respaldo para películas poco conocidas: busca trailers/escenas en YouTube sin API key
+async function findFallbackYoutubeIds(title, maxIds = 4) {
+  try {
+    const query = `${title} movie trailer scene`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5500);
+    const res = await fetch(
+      `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`,
+      {
+        signal: controller.signal,
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+          "Accept-Language": "es-MX,es;q=0.9,en;q=0.8",
+          Cookie: "CONSENT=YES+cb",
+        },
+      }
+    );
+    clearTimeout(timer);
+    if (!res.ok) return [];
+
+    const html = await res.text();
+    const regex = /"videoId":"([a-zA-Z0-9_-]{11})"/g;
+    const ids = [];
+    const seen = new Set();
+    let match;
+    while ((match = regex.exec(html)) !== null && ids.length < maxIds) {
+      const id = match[1];
+      if (!seen.has(id)) {
+        seen.add(id);
+        ids.push(id);
+      }
+    }
+    return ids;
+  } catch {
+    return [];
+  }
+}
+
+async function downloadSingleCandidate(cand) {
+  const tryUrls = Array.isArray(cand.tryThumbUrls)
+    ? cand.tryThumbUrls
+    : [cand.thumbUrl];
+
+  for (let i = 0; i < tryUrls.length; i++) {
+    const thumbUrl = tryUrls[i];
+    const fullUrl = Array.isArray(cand.tryFullUrls)
+      ? cand.tryFullUrls[i] || thumbUrl
+      : cand.fullUrl || thumbUrl;
+
+    if (!isAllowedImageUrl(thumbUrl) || !isAllowedImageUrl(fullUrl)) continue;
+
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 6000);
+      const res = await fetch(thumbUrl, { signal: controller.signal });
+      clearTimeout(timer);
+      if (!res.ok) continue;
+
+      const arrBuf = await res.arrayBuffer();
+      // Descarta placeholders grises/vacíos (< 3.5 KB)
+      if (arrBuf.byteLength < 3500) continue;
+
+      return {
+        fullUrl,
+        source: cand.source || "tmdb",
+        mimeType: res.headers.get("content-type") || "image/jpeg",
+        base64: Buffer.from(arrBuf).toString("base64"),
+      };
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+async function buildVerifiedImagePool({
+  title,
+  imageCandidates = [],
+  imagePaths = [],
+  maxFinal = 18,
+}) {
+  const rawList = [];
+  const seenKey = new Set();
+
+  const pushCand = (cand) => {
+    const key = cand.fullUrl || cand.tryFullUrls?.[0] || cand.thumbUrl;
+    if (!key || seenKey.has(key)) return;
+    seenKey.add(key);
+    rawList.push(cand);
+  };
+
+  // 1. Candidatos enviados por el frontend (TMDB + YouTube clips/trailers)
+  if (Array.isArray(imageCandidates) && imageCandidates.length > 0) {
+    imageCandidates.forEach((c) => {
+      if (c?.source === "yt" && c.ytId && /^[a-zA-Z0-9_-]{11}$/.test(c.ytId)) {
+        const frame = [1, 2, 3].includes(c.frame) ? c.frame : 2;
+        pushCand({
+          source: "yt",
+          tryThumbUrls: [
+            `https://i.ytimg.com/vi/${c.ytId}/mq${frame}.jpg`,
+            `https://i.ytimg.com/vi/${c.ytId}/hq${frame}.jpg`,
+          ],
+          tryFullUrls: [
+            `https://i.ytimg.com/vi/${c.ytId}/mq${frame}.jpg`,
+            `https://i.ytimg.com/vi/${c.ytId}/hq${frame}.jpg`,
+          ],
+        });
+      } else if (c?.thumbUrl && c?.fullUrl) {
+        pushCand({
+          source: c.source || "tmdb",
+          thumbUrl: c.thumbUrl,
+          fullUrl: c.fullUrl,
+        });
+      }
+    });
+  }
+
+  // Compatibilidad con formato anterior imagePaths
+  if (Array.isArray(imagePaths)) {
+    imagePaths.forEach((p) => {
+      if (typeof p === "string" && /^\/[a-zA-Z0-9._-]+$/.test(p)) {
+        pushCand({
+          source: "tmdb",
+          thumbUrl: `https://image.tmdb.org/t/p/w300${p}`,
+          fullUrl: `https://image.tmdb.org/t/p/w780${p}`,
+        });
+      }
+    });
+  }
+
+  // Descargar los primeros 22 candidatos en paralelo
+  const firstBatch = await Promise.all(
+    rawList.slice(0, 22).map((c) => downloadSingleCandidate(c))
+  );
+  let loaded = firstBatch.filter(Boolean);
+
+  // 2. Si es película poco conocida y juntamos menos de 13 fotogramas, buscar trailers/escenas en YouTube
+  if (loaded.length < 13 && title) {
+    const ytIds = await findFallbackYoutubeIds(title, 4);
+    const extraCands = [];
+    ytIds.forEach((ytId) => {
+      [1, 2, 3].forEach((frame) => {
+        const key = `https://i.ytimg.com/vi/${ytId}/mq${frame}.jpg`;
+        if (!seenKey.has(key)) {
+          seenKey.add(key);
+          extraCands.push({
+            source: "yt",
+            tryThumbUrls: [
+              `https://i.ytimg.com/vi/${ytId}/mq${frame}.jpg`,
+              `https://i.ytimg.com/vi/${ytId}/hq${frame}.jpg`,
+            ],
+            tryFullUrls: [
+              `https://i.ytimg.com/vi/${ytId}/mq${frame}.jpg`,
+              `https://i.ytimg.com/vi/${ytId}/hq${frame}.jpg`,
+            ],
+          });
+        }
+      });
+    });
+
+    if (extraCands.length > 0) {
+      const extraBatch = await Promise.all(
+        extraCands.slice(0, 12).map((c) => downloadSingleCandidate(c))
+      );
+      loaded = loaded.concat(extraBatch.filter(Boolean));
+    }
+  }
+
+  // Deduplicar por fullUrl y limitar al máximo que enviamos a Gemini
+  const uniqueLoaded = [];
+  const usedUrls = new Set();
+  for (const img of loaded) {
+    if (!usedUrls.has(img.fullUrl)) {
+      usedUrls.add(img.fullUrl);
+      uniqueLoaded.push(img);
+    }
+    if (uniqueLoaded.length >= maxFinal) break;
+  }
+
+  return uniqueLoaded;
 }
 
 // ==================== 1. QUIZ + TROFEO TEMÁTICO CON GEMINI ====================
@@ -271,13 +434,14 @@ Reglas:
   }
 });
 
-// ==================== 2. 10 ESCENAS REALES (DESCARTE DE PÓSTERS + ARCO COMPLETO) ====================
+// ==================== 2. 10 ESCENAS VISUALES (SIEMPRE CON IMAGEN REAL) ====================
 app.post("/generate-scenes", async (req, res) => {
   try {
     const {
       title,
       overview = "",
       count = 10,
+      imageCandidates = [],
       imagePaths = [],
     } = req.body || {};
 
@@ -285,57 +449,40 @@ app.post("/generate-scenes", async (req, res) => {
       return res.status(400).json({ error: "Falta el título de la película." });
     }
 
-    const safeCount = Math.max(5, Math.min(12, Number(count) || 10));
-    const loadedImages = await fetchTmdbThumbnails(imagePaths, 18);
+    const requestedCount = Math.max(5, Math.min(12, Number(count) || 10));
+    const loadedImages = await buildVerifiedImagePool({
+      title,
+      imageCandidates,
+      imagePaths,
+      maxFinal: 18,
+    });
 
-    const buildTextOnlyPrompt = () => `
-Eres un experto cinéfilo en español de México.
-Película: "${title}"
-Sinopsis de referencia: "${overview}"
-
-Genera EXACTAMENTE ${safeCount} escenas MÁS ICÓNICAS Y MEMORABLES de TODA la película "${title}", cubriendo obligatoriamente toda la historia:
-- 2 escenas del inicio
-- 3 escenas del desarrollo / pasado / momentos divertidos o tiernos
-- 3 escenas del clímax o gran giro
-- 2 escenas del cierre y final emotivo
-
-Devuelve ÚNICAMENTE un JSON válido:
-{
-  "highlightMoments": [
-    {
-      "id": "s1",
-      "emoji": "🎄",
-      "title": "Descripción breve y reconocible de la escena (máx 11 palabras)",
-      "imageIndex": null
+    if (loadedImages.length === 0) {
+      return res.status(404).json({
+        error: "No se encontraron fotogramas reales disponibles para esta película.",
+      });
     }
-  ]
-}
-`;
 
-    let modelUsed = "";
-    let parsed = null;
+    const targetCount = Math.min(requestedCount, loadedImages.length);
 
-    if (loadedImages.length > 0) {
-      const visionIntro = `
+    const visionIntro = `
 Eres un curador experto de cine en español de México.
 Película: "${title}"
 Sinopsis de referencia: "${overview}"
 
-Te entrego ${loadedImages.length} imágenes candidatas de TMDB numeradas del índice 0 al ${
-        loadedImages.length - 1
-      }.
+Te entrego ${loadedImages.length} imágenes candidatas de "${title}" numeradas del índice 0 al ${
+      loadedImages.length - 1
+    }.
 
-REGLA CRÍTICA DE FILTRADO (OBLIGATORIA):
-- Muchas imágenes de TMDB son PÓSTERS, PORTADAS, BANNERS PROMOCIONALES, FONDOS DE ESTUDIO (fondo negro o plano) O PERSONAJES POSANDO A CÁMARA.
-- **DESCARTA Y RECHAZA OBLIGATORIAMENTE** cualquier imagen que sea póster, arte promocional, portada, collage, fondo negro con objeto/mano, o personaje posando para la publicidad.
-- **SELECCIONA ÚNICAMENTE FOTOGRAMAS REALES** sacados de escenas dentro de la película (donde se ve una escena real de la trama con escenografía y acción).
-- Si dos fotogramas muestran casi la misma escena o el mismo plano, elige solo el mejor y descarta el repetido.
-
-TU TAREA PARA ARMAR EXACTAMENTE ${safeCount} ESCENAS:
-1. De las imágenes candidatas, elige hasta ${safeCount} FOTOGRAMAS REALES (no pósters) que representen escenas variadas e icónicas de "${title}".
-2. Para cada fotograma real que elijas, asigna su índice exacto en "imageIndex" y redacta qué momento concreto de la historia está ocurriendo en esa escena (máximo 11 palabras). PROHIBIDO usar palabras como "póster", "portada", "promocional", "pose clásica" o "primer plano".
-3. Si después de descartar pósters y duplicados te quedan menos de ${safeCount} fotogramas reales, **COMPLETA las escenas restantes con "imageIndex": null** usando los momentos más icónicos e inolvidables que falten de la película (por ejemplo: el pasado del protagonista, el momento más gracioso, el clímax o el final emotivo) para que el listado SIEMPRE cubra inicio, desarrollo, clímax y final.
-4. Ordena las EXACTAMENTE ${safeCount} escenas de forma cronológica (del inicio al final de la película).
+REGLAS OBLIGATORIAS:
+1. Debes elegir EXACTAMENTE ${targetCount} imágenes distintas de las candidatas y asignar a CADA UNA su índice entero exacto en "imageIndex" (0 a ${
+      loadedImages.length - 1
+    }). **ESTÁ ESTRICTAMENTE PROHIBIDO usar null o inventar escenas sin imagen.**
+2. Prioriza FOTOGRAMAS REALES dentro de la película (personajes actuando, diálogos, escenarios, momentos graciosos, emotivos o del clímax). Evita al máximo pósters con texto gigante, logos, pantallas negras, escenas repetidas o videos no relacionados.
+3. Observa cada fotograma que elegiste y escribe una descripción natural, precisa y reconocible de QUÉ está pasando en esa escena dentro de "${title}" (máximo 11 palabras).
+   - PROHIBIDO mencionar "póster", "portada", "tráiler", "imagen", "fotograma", "promocional" o "primer plano".
+   - Si no estás 100% seguro del nombre de un personaje secundario, describe la acción que realmente se ve en la escena conectada a la historia de "${title}" sin inventar hechos falsos.
+4. Ordena las ${targetCount} escenas cronológicamente desde el inicio hasta el final de la película.
 
 Devuelve ÚNICAMENTE un JSON válido con esta estructura exacta:
 {
@@ -343,87 +490,80 @@ Devuelve ÚNICAMENTE un JSON válido con esta estructura exacta:
     {
       "id": "s1",
       "emoji": "🎄",
-      "title": "Descripción clara de la escena de la trama (máx 11 palabras)",
+      "title": "Descripción clara de la escena que se ve en la foto (máx 11 palabras)",
       "imageIndex": 0
     }
   ]
 }
 `;
 
-      const parts = [{ text: visionIntro }];
-      loadedImages.forEach((img, idx) => {
-        parts.push({ text: `Candidata índice ${idx}:` });
-        parts.push({
-          inlineData: {
-            mimeType: img.mimeType,
-            data: img.base64,
-          },
-        });
+    const parts = [{ text: visionIntro }];
+    loadedImages.forEach((img, idx) => {
+      parts.push({ text: `Imagen índice ${idx}:` });
+      parts.push({
+        inlineData: {
+          mimeType: img.mimeType,
+          data: img.base64,
+        },
       });
+    });
 
-      try {
-        const visionRes = await generateJsonWithGemini(parts, {
-          temperature: 0.4,
-          validate: (p) =>
-            Array.isArray(p?.highlightMoments) &&
-            p.highlightMoments.length >= Math.min(safeCount, 5),
+    const { modelUsed, data: parsed } = await generateJsonWithGemini(parts, {
+      temperature: 0.4,
+      validate: (p) =>
+        Array.isArray(p?.highlightMoments) && p.highlightMoments.length >= 3,
+    });
+
+    // Garantiza que CADA tarjeta tenga su imagen real única (nunca tarjetas vacías con solo emoji)
+    const usedIndices = new Set();
+    const cleanMoments = [];
+
+    for (const m of parsed.highlightMoments) {
+      if (cleanMoments.length >= targetCount) break;
+      const idx = m?.imageIndex;
+      if (
+        typeof idx !== "number" ||
+        !Number.isInteger(idx) ||
+        idx < 0 ||
+        idx >= loadedImages.length ||
+        usedIndices.has(idx)
+      ) {
+        continue;
+      }
+      usedIndices.add(idx);
+
+      const rawTitle =
+        typeof m === "string"
+          ? m
+          : (m?.title || "").trim() || `Momento clave ${cleanMoments.length + 1}`;
+
+      cleanMoments.push({
+        id: `s${cleanMoments.length + 1}`,
+        emoji: m?.emoji || "🎬",
+        title: rawTitle,
+        imageUrl: loadedImages[idx].fullUrl,
+      });
+    }
+
+    // Si Gemini dejó menos de targetCount por índices inválidos, completamos con imágenes reales restantes
+    if (cleanMoments.length < targetCount) {
+      const remaining = loadedImages
+        .map((img, i) => ({ img, i }))
+        .filter(({ i }) => !usedIndices.has(i));
+
+      for (const { img } of remaining) {
+        if (cleanMoments.length >= targetCount) break;
+        cleanMoments.push({
+          id: `s${cleanMoments.length + 1}`,
+          emoji: "🎬",
+          title: `Escena destacada de ${title}`,
+          imageUrl: img.fullUrl,
         });
-        modelUsed = visionRes.modelUsed;
-        parsed = visionRes.data;
-      } catch (visionErr) {
-        console.warn(
-          "Falló análisis visual, usando respaldo solo texto:",
-          visionErr.message
-        );
       }
     }
 
-    if (!parsed) {
-      const textRes = await generateJsonWithGemini(buildTextOnlyPrompt(), {
-        temperature: 0.65,
-        validate: (p) =>
-          Array.isArray(p?.highlightMoments) && p.highlightMoments.length >= 5,
-      });
-      modelUsed = textRes.modelUsed;
-      parsed = textRes.data;
-    }
-
-    const usedImageIndices = new Set();
-    const promoRegex = /\b(p[oó]ster|portada|promocional|cartel oficial|pose cl[aá]sica)\b/i;
-
-    const cleanMoments = parsed.highlightMoments
-      .slice(0, safeCount)
-      .map((m, idx) => {
-        const rawTitle =
-          typeof m === "string" ? m : m?.title || `Escena ${idx + 1}`;
-        const looksLikePromo = promoRegex.test(rawTitle);
-
-        let imgIdx =
-          !looksLikePromo &&
-          typeof m?.imageIndex === "number" &&
-          m.imageIndex >= 0 &&
-          m.imageIndex < loadedImages.length &&
-          !usedImageIndices.has(m.imageIndex)
-            ? m.imageIndex
-            : null;
-
-        if (imgIdx !== null) usedImageIndices.add(imgIdx);
-
-        return {
-          id: m?.id || `s${idx + 1}`,
-          emoji: m?.emoji || "🎬",
-          title: rawTitle,
-          imageUrl:
-            imgIdx !== null
-              ? `https://image.tmdb.org/t/p/w780${loadedImages[imgIdx].path}`
-              : "",
-        };
-      });
-
     console.log(
-      `Escenas (${cleanMoments.length}, fotogramas reales: ${
-        cleanMoments.filter((x) => x.imageUrl).length
-      }/${loadedImages.length} candidatas) para "${title}" usando: ${modelUsed}`
+      `Escenas visuales (${cleanMoments.length}/${loadedImages.length} candidatas) para "${title}" usando: ${modelUsed}`
     );
 
     return res.json({
